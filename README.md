@@ -9,6 +9,9 @@ FastAPI service for the Applied Generative AI course.
 * Assignment 3: a DCGAN that generates hand-written digits, trained on MNIST
 * Assignment 4: a diffusion model and an energy-based model that generate
   CIFAR-10 images
+* Module 9 class activity: GPT-2 fine-tuned on Nectar for question answering
+* Assignment 5: the same GPT-2 post-trained with reinforcement learning to
+  answer in a fixed format
 
 ## Project layout
 
@@ -25,12 +28,20 @@ sps_genai/
 │   ├── diffusion_model.py   # Sinusoidal embedding, UNet, schedule, reverse sampler
 │   ├── energy_model.py      # Energy network and Langevin sampler
 │   ├── image_generator.py   # Weight loading and PNG encoding for both
+│   ├── llm_model.py         # GPT-2 loading, LoRA adapters, answer generation
+│   ├── format_reward.py     # Rule-based reward for the Assignment 5 format
 │   ├── main.py              # FastAPI app and endpoints
 │   └── weights/
 │       ├── cnn_cifar10.pt          # Trained CIFAR-10 classifier
 │       ├── gan_generator.pt        # Trained MNIST generator
 │       ├── diffusion_cifar10.pt    # Trained diffusion UNet (EMA weights)
-│       └── energy_cifar10.pt       # Trained energy network
+│       ├── energy_cifar10.pt       # Trained energy network
+│       ├── gpt2_nectar_sft_lora.pt # Module 9 LoRA adapter
+│       └── gpt2_format_rl_lora.pt  # Assignment 5 RL adapter
+├── training/
+│   ├── sft_nectar.py        # Module 9 supervised fine-tuning
+│   ├── rl_format.py         # Assignment 5 RL post-training
+│   └── evaluate_format.py   # Before/after comparison
 ├── Dockerfile
 ├── .dockerignore
 ├── pyproject.toml
@@ -53,7 +64,10 @@ roughly 2.5 GB of CUDA libraries that a CPU container cannot use. macOS wheels
 come from PyPI as usual.
 
 The trained CNN and GAN weights are committed to the repository, so nothing needs
-to be downloaded or trained before the models work.
+to be downloaded or trained before the models work. The GPT-2 endpoints are the
+exception: the repository holds only their small LoRA adapters, and the 124M
+base checkpoint is fetched from Hugging Face once (the Docker build bakes it
+into the image).
 
 ## Running locally
 
@@ -93,6 +107,10 @@ layer is cached. No model download or training happens at run time.
 | GET | `/classes` | List the ten CIFAR-10 class names |
 | POST | `/generate_digits` | Generate hand-written digits with the GAN |
 | GET | `/generate_digits/preview` | Tiled PNG of generated digits |
+| POST | `/generate_images` | CIFAR-10 images from the diffusion or energy model |
+| GET | `/generate_images/preview` | Tiled PNG of generated images |
+| POST | `/generate_with_llm` | Answer a question with the Module 9 GPT-2 |
+| POST | `/generate_with_rl` | Answer a question with the RL post-trained GPT-2 |
 
 ### `POST /embedding`
 
@@ -398,3 +416,114 @@ without which the loss is unbounded below and the model escapes by sending both 
 to infinity instead of learning. Finished Langevin chains are kept in a replay buffer and
 most batches resume one, because chains need a long mixing time that would be thrown away
 if every batch restarted from noise.
+
+## Question answering with GPT-2
+
+Two endpoints answer questions with `openai-community/gpt2`. Both take the
+request shape from the Module 9 activity, where `start_word` carries the
+question and `length` caps the number of new tokens.
+
+| Endpoint | Model |
+|---|---|
+| `POST /generate_with_llm` | GPT-2 fine-tuned on Nectar question answering (Module 9 activity) |
+| `POST /generate_with_rl` | The same model after reinforcement-learning post-training (Assignment 5) |
+
+```bash
+curl -X POST http://127.0.0.1:8000/generate_with_rl \
+     -H "Content-Type: application/json" \
+     -d '{"start_word": "How do I make a cup of tea?", "length": 80, "seed": 3}'
+```
+
+```json
+{
+  "generated_text": "That's a great question in a way that can help explain why you're not able to make a cup of tea. Please let me know if you have any other questions!",
+  "format_ok": true
+}
+```
+
+`format_ok` says whether the answer opens with "That is a great question"
+(or "That's a great question") and ends with "let me know if you have any
+other questions". `temperature` (default 0.7, 0 for greedy) and `seed` are
+optional. The first request loads GPT-2, which takes a few seconds.
+
+### Module 9: supervised fine-tuning
+
+`training/sft_nectar.py` takes single-turn prompts from
+[Nectar](https://huggingface.co/datasets/berkeley-nest/Nectar) with their
+rank-1 answer, keeps pairs whose question fits in 64 tokens and answer in 96,
+and trains on
+
+```
+Question: <question>
+Answer: <answer><|endoftext|>
+```
+
+with the loss masked to the answer tokens. Instead of updating all 124M
+weights, it trains rank-16 LoRA adapters on every attention and MLP projection
+(2.36M parameters), so the result is a 4.7 MB file in `app/weights` rather than
+a 500 MB checkpoint. 600 steps of batch 8 took the held-out loss from
+2.57 to 2.11.
+
+### Assignment 5: reinforcement-learning post-training
+
+`training/rl_format.py` treats the Module 9 model as the policy and rewards
+answers that follow the format. It is the policy-gradient method from the
+Module 11 notebook (maximise expected return by weighting each action's
+log-probability with the episode's reward) with the standard additions that
+make it work on a language model:
+
+* **Reward.** A rule in `app/format_reward.py`, no learned judge. Because the
+  Module 9 model starts an answer with "That" only 0.3% of the time, the rule
+  is shaped: partial credit for each leading character of the opening, and for
+  how much of the closing already appears at the end. A bonus of 1 goes to
+  answers that have both. Answers that are only the two phrases, or that
+  repeat a phrase, are penalised.
+* **Baseline.** Six answers are sampled per question and each answer's reward
+  is compared with the mean of its group, as in GRPO, so no value network is
+  needed.
+* **Clipping.** PPO's clipped ratio limits how far one batch can move the
+  policy.
+* **KL penalty.** A penalty on the divergence from the Module 9 model keeps the
+  answers close to ordinary question answering. The reference costs no memory:
+  it is the same network with the RL adapter switched off.
+* **Exploration episodes.** Each iteration also samples many short episodes
+  that cover only the first eight tokens, and many short endings that restart
+  from part of one of the policy's own answers. They are cheap and they are
+  where the two phrases were first found.
+
+The RL adapter (rank 8, 1.18M parameters, 2.4 MB) is stacked on the merged
+Module 9 weights. It was trained for 220 iterations of 6 questions x 6 answers
+on CPU, in three resumed runs: iterations 1-120 found "That", 121-160 added
+the closing restarts and found the full opening, and 161-220 switched the
+closing credit to the word-order version above, after which the closing took
+off within 20 iterations. The published adapter is the iteration-220
+checkpoint; iteration 240 scored lower (86%) on the same check.
+
+`training/evaluate_format.py` reproduces the comparison:
+
+| 100 held-out questions | Module 9 model | After RL |
+|---|---:|---:|
+| Full format | 0% | **99%** |
+| Starts with the opening | 0% | 100% |
+| Ends with the closing | 0% | 100% |
+| Answer ends before the token cap | 79% | 100% |
+| Mean answer length (words) | 40.5 | 24.5 |
+| Loss on the reference Nectar answers | 2.07 | 2.80 |
+
+The last two rows are the cost. The reward only checks the frame, so RL
+shortened the body between the two phrases and moved the model away from
+Nectar-style answers; the KL penalty limits that drift but does not stop it.
+The opening also always comes out as the contraction "That's a great
+question", which the rule accepts as the same words.
+
+### Retraining
+
+```bash
+uv sync --group train
+uv run python -m training.sft_nectar --steps 600
+uv run python -m training.rl_format --iterations 220
+uv run python -m training.evaluate_format --questions 100
+```
+
+Each RL iteration takes about 90 seconds on two CPU cores. `--resume` and
+`--start-iteration` continue from a saved adapter.

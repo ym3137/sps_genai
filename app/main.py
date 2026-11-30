@@ -12,21 +12,25 @@ from app.digit_generator import DigitGenerator
 from app.embedding_model import EmbeddingModel
 from app.gan_model import LATENT_DIM
 from app.image_classifier import ImageClassifier
+from app.format_reward import score_format
 from app.image_generator import (
     DiffusionImageGenerator,
     EnergyImageGenerator,
     to_grid,
     to_png,
 )
+from app.llm_model import LLMGenerator
 
 app = FastAPI(
     title="SPS GenAI API",
     description=(
         "Bigram text generation, spaCy word embeddings, CIFAR-10 image "
-        "classification, GAN digit generation, and CIFAR-10 image generation "
-        "with a diffusion model and an energy-based model."
+        "classification, GAN digit generation, CIFAR-10 image generation "
+        "with a diffusion model and an energy-based model, and question "
+        "answering with GPT-2 fine-tuned on Nectar and post-trained with "
+        "reinforcement learning."
     ),
-    version="0.4.0",
+    version="0.5.0",
 )
 
 # Sample corpus for the bigram model
@@ -45,6 +49,7 @@ _image_classifier = None
 _digit_generator = None
 _diffusion_generator = None
 _energy_generator = None
+_llm_generators: dict[str, LLMGenerator] = {}
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_DIGITS = 64
@@ -113,9 +118,33 @@ def get_energy_generator() -> EnergyImageGenerator:
     return _energy_generator
 
 
+def get_llm_generator(variant: str) -> LLMGenerator:
+    """Load the GPT-2 variant on first use; the base checkpoint is cached by Hugging Face."""
+    if variant not in _llm_generators:
+        try:
+            _llm_generators[variant] = LLMGenerator(variant)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="LLM adapter weights are not available on this server.",
+            ) from exc
+    return _llm_generators[variant]
+
+
 class TextGenerationRequest(BaseModel):
     start_word: str = Field(..., examples=["the"])
     length: int = Field(10, ge=1, le=200)
+
+
+class LLMRequest(BaseModel):
+    start_word: str = Field(
+        ...,
+        description="The question to answer.",
+        examples=["What is the capital of France?"],
+    )
+    length: int = Field(80, ge=1, le=200, description="Maximum number of new tokens.")
+    temperature: float = Field(0.7, ge=0.0, le=2.0, description="0 means greedy decoding.")
+    seed: int | None = Field(None, description="Set for a reproducible answer.")
 
 
 class EmbeddingRequest(BaseModel):
@@ -194,6 +223,37 @@ def read_root():
 def generate_text(request: TextGenerationRequest):
     generated_text = bigram_model.generate_text(request.start_word, request.length)
     return {"generated_text": generated_text}
+
+
+def _answer(variant: str, request: LLMRequest) -> dict:
+    question = request.start_word.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="`start_word` must not be empty.")
+    generator = get_llm_generator(variant)
+    text = generator.answer(
+        question,
+        max_new_tokens=request.length,
+        temperature=request.temperature,
+        seed=request.seed,
+    )
+    return {"generated_text": text, "format_ok": score_format(text)["format_ok"]}
+
+
+@app.post("/generate_with_llm")
+def generate_with_llm(request: LLMRequest):
+    """Answer a question with GPT-2 fine-tuned on Nectar (Module 9 activity)."""
+    return _answer("sft", request)
+
+
+@app.post("/generate_with_rl")
+def generate_with_rl(request: LLMRequest):
+    """Answer a question with the Module 9 model after RL post-training.
+
+    The policy was rewarded for answers that open with "That is a great
+    question" and close with "let me know if you have any other questions".
+    `format_ok` reports whether this answer does.
+    """
+    return _answer("rl", request)
 
 
 @app.post("/embedding", response_model=EmbeddingResponse)

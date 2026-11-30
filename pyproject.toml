@@ -1,7 +1,7 @@
 [project]
 name = "sps-genai"
-version = "0.2.0"
-description = "Applied Generative AI: FastAPI service with bigram text generation, spaCy word embeddings, a CIFAR-10 CNN classifier, an MNIST GAN, and CIFAR-10 diffusion and energy-based image generation"
+version = "0.3.0"
+description = "Applied Generative AI: FastAPI service with bigram text generation, spaCy word embeddings, a CIFAR-10 CNN classifier, an MNIST GAN, CIFAR-10 diffusion and energy-based image generation, and GPT-2 question answering post-trained with RL"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
     "spacy>=3.8.16",
     "torch>=2.6.0",
     "torchvision>=0.21.0",
+    "transformers>=4.57.0",
 ]
 
 [tool.uv.sources]
@@ -27,3 +28,7 @@ torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
+
+# Only needed to rerun the training scripts in training/, not by the API.
+[dependency-groups]
+train = ["pyarrow>=18.0.0"]

@@ -36,6 +36,14 @@ COPY pyproject.toml uv.lock /code/
 # The layer is cached as long as pyproject.toml and uv.lock do not change.
 RUN uv sync --frozen --no-dev
 
+# The question-answering endpoints run GPT-2 with LoRA adapters from
+# app/weights. Download the 124M base checkpoint at build time so the container
+# never needs network access at run time.
+ENV HF_HOME=/code/.hf_cache
+RUN uv run --frozen --no-dev python -c "from transformers import AutoModelForCausalLM, AutoTokenizer; \
+AutoTokenizer.from_pretrained('openai-community/gpt2'); \
+AutoModelForCausalLM.from_pretrained('openai-community/gpt2')"
+
 # Copy the application code, including the trained CNN weights in app/weights.
 # Doing this after the dependency layer means code edits do not trigger a
 # reinstall of the dependencies.
